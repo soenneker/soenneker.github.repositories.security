@@ -70,13 +70,14 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken)
                                                             .NoSync();
 
-        var alerts = new List<CodeScanningAlertItems>();
+        List<CodeScanningAlertItems>? alerts = null;
         var page = 1;
         const int perPage = 100;
 
+        var endpoint = client.Repos[owner][name].CodeScanning.Alerts;
         while (true)
         {
-            List<CodeScanningAlertItems>? response = await client.Repos[owner][name].CodeScanning.Alerts.GetAsync(config =>
+            List<CodeScanningAlertItems>? response = await endpoint.GetAsync(config =>
             {
                 config.QueryParameters.Page = page;
                 config.QueryParameters.PerPage = perPage;
@@ -86,7 +87,8 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             if (response == null || response.Count == 0)
                 break;
 
-            alerts.AddRange(response);
+            if (alerts == null) alerts = response;
+            else alerts.AddRange(response);
 
             if (response.Count < perPage)
                 break;
@@ -94,7 +96,7 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             page++;
         }
 
-        return alerts;
+        return alerts ?? [];
     }
 
     public async ValueTask<List<SecretScanningAlert>> GetSecretScanningAlerts(string owner, string name, string? state = "open",
@@ -103,13 +105,14 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken)
                                                             .NoSync();
 
-        var alerts = new List<SecretScanningAlert>();
+        List<SecretScanningAlert>? alerts = null;
         var page = 1;
         const int perPage = 100;
 
+        var endpoint = client.Repos[owner][name].SecretScanning.Alerts;
         while (true)
         {
-            List<SecretScanningAlert>? response = await client.Repos[owner][name].SecretScanning.Alerts.GetAsync(config =>
+            List<SecretScanningAlert>? response = await endpoint.GetAsync(config =>
             {
                 config.QueryParameters.Page = page;
                 config.QueryParameters.PerPage = perPage;
@@ -122,7 +125,8 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             if (response == null || response.Count == 0)
                 break;
 
-            alerts.AddRange(response);
+            if (alerts == null) alerts = response;
+            else alerts.AddRange(response);
 
             if (response.Count < perPage)
                 break;
@@ -130,7 +134,7 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             page++;
         }
 
-        return alerts;
+        return alerts ?? [];
     }
 
     public async ValueTask LogAllSecurityAlerts(string owner, string name, CancellationToken cancellationToken = default)
@@ -251,10 +255,10 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             var page = 1;
             List<CodeScanningAlertItems>? alerts;
 
+            var endpoint = client.Repos[owner][name].CodeScanning.Alerts;
             do
             {
-                alerts = await client.Repos[owner][name]
-                    .CodeScanning.Alerts.GetAsync(config =>
+                alerts = await endpoint.GetAsync(config =>
                     {
                         config.QueryParameters.PerPage = 100;
                         config.QueryParameters.Page = page;
@@ -292,10 +296,10 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             var page = 1;
             List<SecretScanningAlert>? alerts;
 
+            var endpoint = client.Repos[owner][name].SecretScanning.Alerts;
             do
             {
-                alerts = await client.Repos[owner][name]
-                    .SecretScanning.Alerts.GetAsync(config =>
+                alerts = await endpoint.GetAsync(config =>
                     {
                         config.QueryParameters.PerPage = 100;
                         config.QueryParameters.Page = page;
