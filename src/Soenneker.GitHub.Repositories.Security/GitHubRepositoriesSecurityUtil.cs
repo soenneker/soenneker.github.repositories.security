@@ -1,4 +1,8 @@
 using Microsoft.Extensions.Logging;
+using DependabotAlerts = Soenneker.GitHub.OpenApiClient.Repos.Item.Item.Dependabot.Alerts.AlertsRequestBuilder;
+using CodeAlerts = Soenneker.GitHub.OpenApiClient.Repos.Item.Item.CodeScanning.Alerts.AlertsRequestBuilder;
+using SecretAlerts = Soenneker.GitHub.OpenApiClient.Repos.Item.Item.SecretScanning.Alerts.AlertsRequestBuilder;
+using Microsoft.Kiota.Abstractions;
 using Soenneker.Extensions.Task;
 using Soenneker.Extensions.ValueTask;
 using Soenneker.GitHub.ClientUtil.Abstract;
@@ -30,7 +34,7 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
 
     public async ValueTask TogglePushProtection(string owner, string name, bool enable, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Toggling push protection for {Owner}/{Name}: {Enabled}", owner, name, enable);
+        GitHubRepositoriesSecurityLog.TogglePushProtection(_logger, owner, name, enable, null);
 
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken).NoSync();
         var requestBody = new ReposUpdateRequest
@@ -55,15 +59,23 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         GitHubOpenApiClient client = await _gitHubClientUtil.Get(cancellationToken)
                                                             .NoSync();
 
-        List<DependabotAlert>? response = await client.Repos[owner][name].Dependabot.Alerts.GetAsync(config =>
-        {
-            config.QueryParameters.PerPage = 100;
-            if (!string.IsNullOrEmpty(state))
-                config.QueryParameters.State = state;
-        }, cancellationToken).NoSync();
-
+        var endpoint = client.Repos[owner][name].Dependabot.Alerts;
+        List<DependabotAlert>? response = await endpoint.GetAsync(state == "open" ? ConfigureOpen : ConfigureState(state), cancellationToken).NoSync();
         return response ?? [];
     }
+
+    private static void ConfigureOpen(RequestConfiguration<DependabotAlerts.AlertsRequestBuilderGetQueryParameters> config)
+    {
+        config.QueryParameters.PerPage = 100;
+        config.QueryParameters.State = "open";
+    }
+
+    private static Action<RequestConfiguration<DependabotAlerts.AlertsRequestBuilderGetQueryParameters>> ConfigureState(string? state) => config =>
+    {
+        config.QueryParameters.PerPage = 100;
+        if (!string.IsNullOrEmpty(state))
+            config.QueryParameters.State = state;
+    };
 
     public async ValueTask<List<CodeScanningAlertItems>> GetCodeScanningAlerts(string owner, string name, CancellationToken cancellationToken = default)
     {
@@ -75,14 +87,16 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         const int perPage = 100;
 
         var endpoint = client.Repos[owner][name].CodeScanning.Alerts;
+        Action<RequestConfiguration<CodeAlerts.AlertsRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = perPage;
+            config.QueryParameters.State = CodeScanningAlertStateQuery.Open;
+        };
+
         while (true)
         {
-            List<CodeScanningAlertItems>? response = await endpoint.GetAsync(config =>
-            {
-                config.QueryParameters.Page = page;
-                config.QueryParameters.PerPage = perPage;
-                config.QueryParameters.State = CodeScanningAlertStateQuery.Open;
-            }, cancellationToken).NoSync();
+            List<CodeScanningAlertItems>? response = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
 
             if (response == null || response.Count == 0)
                 break;
@@ -110,17 +124,19 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         const int perPage = 100;
 
         var endpoint = client.Repos[owner][name].SecretScanning.Alerts;
+        Action<RequestConfiguration<SecretAlerts.AlertsRequestBuilderGetQueryParameters>> configurePage = config =>
+        {
+            config.QueryParameters.Page = page;
+            config.QueryParameters.PerPage = perPage;
+            if (!string.IsNullOrEmpty(state))
+                config.QueryParameters.State = string.Equals(state, "resolved", StringComparison.OrdinalIgnoreCase)
+                    ? SecretScanningAlertStateEnum.Resolved
+                    : SecretScanningAlertStateEnum.Open;
+        };
+
         while (true)
         {
-            List<SecretScanningAlert>? response = await endpoint.GetAsync(config =>
-            {
-                config.QueryParameters.Page = page;
-                config.QueryParameters.PerPage = perPage;
-                if (!string.IsNullOrEmpty(state))
-                    config.QueryParameters.State = string.Equals(state, "resolved", StringComparison.OrdinalIgnoreCase)
-                        ? SecretScanningAlertStateEnum.Resolved
-                        : SecretScanningAlertStateEnum.Open;
-            }, cancellationToken).NoSync();
+            List<SecretScanningAlert>? response = await endpoint.GetAsync(configurePage, cancellationToken).NoSync();
 
             if (response == null || response.Count == 0)
                 break;
@@ -229,12 +245,14 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             if (alerts.Count == 0)
                 return;
 
-            foreach (DependabotAlert alert in alerts)
+            if (_logger.IsEnabled(LogLevel.Information))
             {
-                string? summary = alert.SecurityAdvisory?.Summary;
-                string? severity = alert.SecurityVulnerability?.Severity?.ToString();
-                _logger.LogInformation("{Repo}: [Dependabot] #{Number} severity: {Severity}, summary: {Summary}, updated: {UpdatedAt}", name, alert.Number,
-                    severity, summary ?? "(none)", alert.UpdatedAt);
+                foreach (DependabotAlert alert in alerts)
+                {
+                    string? summary = alert.SecurityAdvisory?.Summary;
+                    string? severity = alert.SecurityVulnerability?.Severity?.ToString();
+                    GitHubRepositoriesSecurityLog.Dependabot(_logger, name, alert.Number, severity, summary ?? "(none)", alert.UpdatedAt, null);
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -243,7 +261,7 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "{Repo}: Could not list Dependabot alerts (security features may be disabled)", name);
+            GitHubRepositoriesSecurityLog.DependabotUnavailable(_logger, name, ex);
         }
     }
 
@@ -256,23 +274,27 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             List<CodeScanningAlertItems>? alerts;
 
             var endpoint = client.Repos[owner][name].CodeScanning.Alerts;
+            Action<RequestConfiguration<CodeAlerts.AlertsRequestBuilderGetQueryParameters>> configurePage = config =>
+            {
+                config.QueryParameters.PerPage = 100;
+                config.QueryParameters.Page = page;
+                config.QueryParameters.State = CodeScanningAlertStateQuery.Open;
+            };
+
             do
             {
-                alerts = await endpoint.GetAsync(config =>
-                    {
-                        config.QueryParameters.PerPage = 100;
-                        config.QueryParameters.Page = page;
-                        config.QueryParameters.State = CodeScanningAlertStateQuery.Open;
-                    }, cancellationToken)
+                alerts = await endpoint.GetAsync(configurePage, cancellationToken)
                     .NoSync();
 
                 if (alerts is not { Count: > 0 })
                     break;
 
-                foreach (CodeScanningAlertItems alert in alerts)
+                if (_logger.IsEnabled(LogLevel.Information))
                 {
-                    _logger.LogInformation("{Repo}: [CodeScanning] #{Number} rule: {RuleId}, severity: {Severity}, created: {CreatedAt}", name, alert.Number,
-                        alert.Rule?.Id, alert.Rule?.SecuritySeverityLevel?.ToString(), alert.CreatedAt);
+                    foreach (CodeScanningAlertItems alert in alerts)
+                    {
+                        GitHubRepositoriesSecurityLog.CodeScanning(_logger, name, alert.Number, alert.Rule?.Id, alert.Rule?.SecuritySeverityLevel?.ToString(), alert.CreatedAt, null);
+                    }
                 }
 
                 page++;
@@ -284,7 +306,7 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "{Repo}: Could not list code scanning alerts (code scanning may be disabled)", name);
+            GitHubRepositoriesSecurityLog.CodeScanningUnavailable(_logger, name, ex);
         }
     }
 
@@ -297,23 +319,27 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
             List<SecretScanningAlert>? alerts;
 
             var endpoint = client.Repos[owner][name].SecretScanning.Alerts;
+            Action<RequestConfiguration<SecretAlerts.AlertsRequestBuilderGetQueryParameters>> configurePage = config =>
+            {
+                config.QueryParameters.PerPage = 100;
+                config.QueryParameters.Page = page;
+                config.QueryParameters.State = SecretScanningAlertStateEnum.Open;
+            };
+
             do
             {
-                alerts = await endpoint.GetAsync(config =>
-                    {
-                        config.QueryParameters.PerPage = 100;
-                        config.QueryParameters.Page = page;
-                        config.QueryParameters.State = SecretScanningAlertStateEnum.Open;
-                    }, cancellationToken)
+                alerts = await endpoint.GetAsync(configurePage, cancellationToken)
                     .NoSync();
 
                 if (alerts is not { Count: > 0 })
                     break;
 
-                foreach (SecretScanningAlert alert in alerts)
+                if (_logger.IsEnabled(LogLevel.Information))
                 {
-                    _logger.LogInformation("{Repo}: [SecretScanning] #{Number} secret type: {SecretType}, created: {CreatedAt}", name, alert.Number,
-                        alert.SecretType, alert.CreatedAt);
+                    foreach (SecretScanningAlert alert in alerts)
+                    {
+                        GitHubRepositoriesSecurityLog.SecretScanning(_logger, name, alert.Number, alert.SecretType, alert.CreatedAt, null);
+                    }
                 }
 
                 page++;
@@ -325,7 +351,7 @@ public sealed class GitHubRepositoriesSecurityUtil : IGitHubRepositoriesSecurity
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "{Repo}: Could not list secret scanning alerts (secret scanning may be disabled)", name);
+            GitHubRepositoriesSecurityLog.SecretScanningUnavailable(_logger, name, ex);
         }
     }
 }
